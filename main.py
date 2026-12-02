@@ -152,6 +152,8 @@ def _al_open():
         db.execute('PRAGMA synchronous=FULL')
         db.execute('CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, stamp REAL NOT NULL, body TEXT NOT NULL)')
         db.execute('CREATE INDEX IF NOT EXISTS activity_snapshot_stamp ON snapshots(stamp)')
+        # 본 봇의 로그 메시지 ID만 별도로 보존한다 (원문 및 개인정보 없음).
+        db.execute('CREATE TABLE IF NOT EXISTS own_log_messages (id TEXT PRIMARY KEY)')
         db.execute('CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, stamp REAL NOT NULL, body TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0)')
         db.commit()
         _al_db = db
@@ -355,6 +357,10 @@ async def _activity_snapshot_only(message):
     # 전송 이벤트는 보고하지 않는다. 오직 삭제/수정 전 내용 확보용으로만 저장.
     if _al_scope(message.guild, message.channel) and not getattr(message.flags, 'ephemeral', False):
         _al_remember(_al_snapshot(message))
+        if message.channel.id == ACTIVITY_LOG_CHANNEL_ID and bot.user is not None and message.author.id == bot.user.id and not message.webhook_id:
+            db = _al_open()
+            with db:
+                db.execute('INSERT OR IGNORE INTO own_log_messages(id) VALUES (?)', (str(message.id),))
 
 
 @bot.listen('on_raw_message_edit')
@@ -399,6 +405,29 @@ async def _activity_edit(payload):
         ('원본 메시지', f'https://discord.com/channels/{GUILD_ID}/{payload.channel_id}/{payload.message_id}')])
 
 
+def _al_is_own_log(mid, snap=None, cached=None):
+    """삭제 수행자가 아니라 삭제된 메시지의 작성자가 이 봇인지 확인."""
+    own_id = getattr(bot.user, 'id', None)
+    if own_id is None:
+        return False
+    if cached is not None and getattr(getattr(cached, 'author', None), 'id', None) == own_id:
+        return True
+    if snap and str(snap.get('author_id')) == str(own_id) and not snap.get('webhook_id'):
+        return True
+    return _al_open().execute('SELECT 1 FROM own_log_messages WHERE id=?', (str(mid),)).fetchone() is not None
+
+
+def _al_queued_own_delete(event):
+    # 이전 버전에서 대기 중인 자체 로그 삭제도 재전송하지 않는다.
+    query = event.get('audit') or {}
+    if not set(query.get('actions', ())) & {'message_delete', 'message_bulk_delete'}:
+        return False
+    own_id = getattr(bot.user, 'id', None)
+    if own_id is not None and str(query.get('author')) == str(own_id):
+        return True
+    return any(_al_is_own_log(value) for key, value in event.get('lines', ()) if key == '메시지 ID')
+
+
 def _al_delete(payload, ids, cached, bulk):
     guild = _al_payload_scope(payload)
     if guild is None:
@@ -409,6 +438,8 @@ def _al_delete(payload, ids, cached, bulk):
     events = []
     for index, mid in enumerate(ids, 1):
         snap = _al_saved(mid, cached.get(mid))
+        if _al_is_own_log(mid, snap, cached.get(mid)):
+            continue
         try:
             aid = int(snap['author_id']) if snap and snap.get('author_id') else None
         except (TypeError, ValueError):
@@ -421,6 +452,8 @@ def _al_delete(payload, ids, cached, bulk):
         title = '🗑️ 메시지 일괄 삭제' if bulk else '🗑️ 메시지 삭제'
         query = _al_audit_info('message_bulk_delete' if bulk else 'message_delete', channel=payload.channel_id, author=aid)
         events.append((when.timestamp(), _al_json({'title': title, 'kind':'delete', 'lines':lines, 'audit':query, 'stamp':when.timestamp()})))
+    if not events:
+        return
     db = _al_open()
     with db:
         db.executemany('INSERT INTO outbox(stamp,body) VALUES (?,?)', events)
@@ -788,7 +821,7 @@ async def _activity_worker():
         embeds=[]; advances=[]; used=0
         for row,event in eligible:
             row_id,_,raw,part=row
-            if part == 0 and 'pages' not in event and _al_is_automated(event):
+            if _al_queued_own_delete(event) or (part == 0 and 'pages' not in event and _al_is_automated(event)):
                 # 의도적으로 제외한 로그는 재시도 대기열에서도 제거한다.
                 with db: db.execute('DELETE FROM outbox WHERE id=?',(row_id,))
                 continue
@@ -805,8 +838,9 @@ async def _activity_worker():
             if i>part: advances.append((row_id,i,len(pages)))
             if i<len(pages): break
         if not embeds: return
-        await channel.send(embeds=embeds,allowed_mentions=discord.AllowedMentions.none())
+        sent = await channel.send(embeds=embeds,allowed_mentions=discord.AllowedMentions.none())
         with db:
+            db.execute('INSERT OR IGNORE INTO own_log_messages(id) VALUES (?)', (str(sent.id),))
             for row_id,i,total in advances:
                 if i>=total: db.execute('DELETE FROM outbox WHERE id=?',(row_id,))
                 else: db.execute('UPDATE outbox SET part=? WHERE id=?',(i,row_id))
@@ -863,14 +897,18 @@ async def _al_backfill(guild):
             continue
         try:
             rows = []
+            own_ids = []
             async for msg in channel.history(limit=BACKFILL_PER_CHANNEL, after=cutoff, oldest_first=False):
                 if getattr(msg.flags, 'ephemeral', False):
                     continue
                 snap = _al_snapshot(msg)
+                if channel.id == ACTIVITY_LOG_CHANNEL_ID and bot.user is not None and msg.author.id == bot.user.id and not msg.webhook_id:
+                    own_ids.append((str(msg.id),))
                 rows.append((str(msg.id), (msg.edited_at or msg.created_at).timestamp(), _al_json(snap)))
             db = _al_open()
             with db:
                 db.executemany('INSERT OR IGNORE INTO snapshots VALUES (?,?,?)', rows)
+                db.executemany('INSERT OR IGNORE INTO own_log_messages(id) VALUES (?)', own_ids)
         except (discord.Forbidden, discord.HTTPException):
             _al_log.warning('최근 원문 확보 실패: #%s', channel.name)
         await asyncio.sleep(0.35)
