@@ -86,6 +86,7 @@ PERMISSION_NAMES = {
 from collections import OrderedDict as _al_OrderedDict
 
 ACTIVITY_LOG_CHANNEL_ID = 1577598281801007145
+ACTIVITY_NEWBIE_ROLE_ID = 1551912492991643730  # 봇의 자동 변경도 기록할 뉴비 역할
 ACTIVITY_LOG_RETENTION_DAYS = 7  # 삭제/수정 전 원문 복구용 내부 스냅샷만
 _al_db = None
 _al_cache = _al_OrderedDict()
@@ -293,6 +294,13 @@ def _al_matching_audits(event):
 
 
 def _al_is_automated(event):
+    query = event.get('audit') or {}
+    actions = set(query.get('actions', ()))
+    # 뉴비 역할에 대한 변경만 자동화 제외 필터의 예외로 둔다.
+    if actions == {'member_role_update'} and query.get('newbie_role_only') is True:
+        return False
+    if actions and actions <= {'role_create', 'role_update', 'role_delete'} and query.get('target') == ACTIVITY_NEWBIE_ROLE_ID:
+        return False
     # 봇 후보가 섞인 관리 기록도 사람의 행동으로 단정하지 않고 제외한다.
     # 감사 로그 자체가 없는 일반 유저 삭제 등은 여전히 미확인으로 기록한다.
     return any(r.get('actor_bot') is True for r in _al_matching_audits(event))
@@ -644,8 +652,16 @@ async def _activity_member_update(before,after):
     if not _al_scope(after.guild): return
     old={r.id:r for r in before.roles}; new={r.id:r for r in after.roles}
     changes=[]
+    newbie_changes=[]
     for keys, roles, label in [(new.keys()-old.keys(),new,'부여된 역할'),(old.keys()-new.keys(),old,'회수된 역할')]:
-        if keys: changes.append((label,'\n'.join(_al_label(roles[k],'역할') for k in sorted(keys))))
+        if ACTIVITY_NEWBIE_ROLE_ID in keys:
+            newbie_changes.append((label,_al_label(roles[ACTIVITY_NEWBIE_ROLE_ID],'역할')))
+        other_keys=keys-{ACTIVITY_NEWBIE_ROLE_ID}
+        if other_keys: changes.append((label,'\n'.join(_al_label(roles[k],'역할') for k in sorted(other_keys))))
+    if newbie_changes:
+        audit=_al_audit_info('member_role_update',after.id)
+        audit['newbie_role_only']=True
+        _al_emit('🎭 뉴비 역할 변경','edit',[('대상 멤버',_al_label(after))]+newbie_changes,audit=audit)
     if changes: _al_emit('🎭 멤버 역할 변경','edit',[('대상 멤버',_al_label(after))]+changes,audit=_al_audit_info('member_role_update',after.id))
     if before.nick != after.nick:
         _al_emit('✏️ 서버 별명 변경','edit',[('대상 멤버',_al_label(after)),('변경 전',before.nick or before.name),('변경 후',after.nick or after.name)],audit=_al_audit_info('member_update',after.id))
