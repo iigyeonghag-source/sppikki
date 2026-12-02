@@ -657,18 +657,95 @@ def _al_split(text, limit=3500):
     return parts
 
 
+def _al_compact(event):
+    # 표시 형식만 변경. 수집/감사 로그 판별/전송 대기열은 그대로 유지한다.
+    import re
+    fields = [(str(k), str(v)) for k, v in event['lines']]
+    attribution = [(str(k), str(v)) for k, v in _al_attribution(event)]
+    footer = []
+    esc = discord.utils.escape_markdown
+
+    def label(value):
+        # 서버 이름 등 본문에 필요한 정보는 유지하고 명시된 ID만 하단으로 이동.
+        m = re.fullmatch(r'(.*) \((유저|봇|웹후크|채널|역할) ID: (\d+)\)', value, re.S)
+        if m:
+            name, kind, ident = m.groups()
+            footer.append(f'{kind} ID: {ident}')
+            return esc(name)
+        return esc(value)
+
+    def take(key):
+        for i, (k, v) in enumerate(fields):
+            if k == key:
+                fields.pop(i)
+                return v
+        return None
+
+    out = []
+    author, channel = take('작성자'), take('채널')
+    if author is not None:
+        line = f'**작성자:** {label(author)}'
+        if channel is not None:
+            line += f'  ·  **채널:** {label(channel)}'
+        out.append(line)
+    elif channel is not None:
+        out.append(f'**채널:** {label(channel)}')
+
+    for key, value in attribution:
+        if value == '일치하는 감사 로그 없음 / 확인 불가':
+            value = '확인 불가 (감사 로그 없음)'
+        elif value == '자진 퇴장 여부 또는 추방·차단 실행자 미확인':
+            value = '자진 퇴장·추방 여부 미확인'
+        if key in ('실행자 후보', '삭제자 후보') and value.endswith(' (감사 로그 대조)'):
+            value = label(value[:-len(' (감사 로그 대조)')]) + ' (감사 로그 대조)'
+        else:
+            value = esc(value)
+        out.append(f'**{esc(key)}:** {value}')
+
+    identity = {'생성 채널','삭제 채널','대상 채널','역할','대상 역할','멤버','대상 멤버','대상 유저','대상','이전 채널','이후 채널'}
+    long_fields = {'삭제된 내용','수정 전','수정 후','초기 설정','삭제 전 설정','허용 권한','권한 변경'}
+    for key, value in fields:
+        if key in ('메시지 ID', '작성 시각'):
+            footer.append(f'{key}: {value}')
+            continue
+        if key == '원본 메시지':
+            out.append(f'[원본 메시지로 이동]({value})')
+            continue
+        if key in identity:
+            rendered = label(value)
+        else:
+            rendered = esc(value)
+        if key in long_fields:
+            out.append(f'**{esc(key)}**\n{rendered}')
+        elif value.startswith('변경 전: ') and '\n변경 후: ' in value:
+            before, after = value[len('변경 전: '):].split('\n변경 후: ', 1)
+            if '\n' not in before and '\n' not in after:
+                out.append(f'**{esc(key)}:** {esc(before)} → {esc(after)}')
+            else:
+                out.append(f'**{esc(key)}**\n{rendered}')
+        else:
+            out.append(f'**{esc(key)}:** {rendered}')
+    # 임베드 footer 길이 제한. 예외적으로 정보가 많아도 잘라 버리지 않는다.
+    footer = list(dict.fromkeys(footer))
+    footer.append('발생: ' + _al_date(event['stamp']))
+    footer_text = ' · '.join(footer)
+    if _al_units(footer_text) > 1700:
+        out.extend(esc(x) for x in footer[:-1])
+        footer_text = footer[-1]
+    return '\n'.join(out), footer_text
+
+
 def _al_pages(event):
-    lines = list(event['lines'])
-    attribution = _al_attribution(event)
-    # 실시간 사건 시간과 전송 시간은 별개. 지연되어도 발생 시각을 유지한다.
-    body = '\n\n'.join(f'**{discord.utils.escape_markdown(str(k))}**\n'+(str(v) if k=='원본 메시지' else discord.utils.escape_markdown(str(v))) for k,v in attribution+lines)
+    body, footer = _al_compact(event)
+    event['compact_footer'] = footer
     return _al_split(body,3500)
 
 
 def _al_embed(event,text,part,total):
     title=event['title'] + (f' ({part+1}/{total})' if total>1 else '')
     embed=discord.Embed(title=title,description=text,color=_al_colors[event['kind']],timestamp=datetime.fromtimestamp(event['stamp'],timezone.utc))
-    embed.set_footer(text='서버 활동 로그 · '+_al_date(event['stamp']))
+    # 이전 버전에서 이미 분할한 대기열은 기존 형식으로 마저 전송한다.
+    embed.set_footer(text=event.get('compact_footer') or ('서버 활동 로그 · '+_al_date(event['stamp'])))
     return embed
 
 
