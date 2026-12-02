@@ -293,10 +293,9 @@ def _al_matching_audits(event):
 
 
 def _al_is_automated(event):
-    # 실행자가 유일하게 식별되고 봇임이 확인된 경우만 제외한다.
-    # 삭제 대상의 작성자가 봇인 것만으로는 삭제 로그를 제외하지 않는다.
-    match = _al_matching_audits(event)
-    return bool(match) and len({r['actor'] for r in match}) == 1 and all(r.get('actor_bot') is True for r in match)
+    # 봇 후보가 섞인 관리 기록도 사람의 행동으로 단정하지 않고 제외한다.
+    # 감사 로그 자체가 없는 일반 유저 삭제 등은 여전히 미확인으로 기록한다.
+    return any(r.get('actor_bot') is True for r in _al_matching_audits(event))
 
 
 def _al_attribution(event):
@@ -352,6 +351,28 @@ def _al_author(snap):
     return f'{snap.get("author", "이름 미확보")} ({kind} ID: {snap["author_id"]})'
 
 
+def _al_bot_message(snap=None, cached=None):
+    """작성자가 봇/웹후크인지 판별. 메시지 삭제 수행자와는 별개."""
+    if cached is not None:
+        if getattr(cached, 'webhook_id', None) or getattr(getattr(cached, 'author', None), 'bot', False):
+            return True
+    if snap and (snap.get('author_bot') or snap.get('webhook_id')):
+        return True
+    return False
+
+
+def _al_queued_bot_message(event):
+    """기존 대기열에 남아 있는 봇 메시지 삭제/수정 보고도 제외."""
+    if event.get('title') not in ('🗑️ 메시지 삭제', '🗑️ 메시지 일괄 삭제', '✏️ 메시지 수정'):
+        return False
+    for key, value in event.get('lines', ()):
+        if key == '작성자' and (' (봇 ID: ' in value or ' (웹후크 ID: ' in value):
+            return True
+        if key == '메시지 ID' and _al_bot_message(_al_saved(value)):
+            return True
+    return False
+
+
 @bot.listen('on_message')
 async def _activity_snapshot_only(message):
     # 전송 이벤트는 보고하지 않는다. 오직 삭제/수정 전 내용 확보용으로만 저장.
@@ -373,7 +394,7 @@ async def _activity_edit(payload):
     after = dict(before or {'id': str(payload.message_id), 'channel_id': str(payload.channel_id), 'created_at': discord.utils.snowflake_time(payload.message_id).isoformat()})
     raw_author = data.get('author') or {}
     if raw_author:
-        after.update(author_id=raw_author.get('id', after.get('author_id')), author=raw_author.get('global_name') or raw_author.get('username') or after.get('author'), author_bot=raw_author.get('bot', after.get('author_bot')))
+        after.update(author_id=raw_author.get('id', after.get('author_id')), author=raw_author.get('global_name') or raw_author.get('username') or after.get('author'), author_bot=raw_author.get('bot', after.get('author_bot', False if raw_author.get('id') and 'username' in raw_author else None)))
     if 'webhook_id' in data:
         after['webhook_id'] = data['webhook_id']
     for key in ('content', 'embeds', 'components'):
@@ -386,9 +407,8 @@ async def _activity_edit(payload):
     if 'edited_timestamp' in data:
         after['edited_at'] = data['edited_timestamp']
     _al_remember(after)
-    # 봇/웹후크 수정은 출력하지 않되 최신 원문은 계속 저장한다.
-    # 사람이 나중에 해당 메시지를 삭제하면 원문을 복구할 수 있다.
-    if after.get('author_bot') or after.get('webhook_id'):
+    # 봇/웹후크 수정은 보고하지 않는다. 작성자 정보가 불완전한 수정도 제외한다.
+    if _al_bot_message(after, payload.cached_message) or after.get('author_bot') is not False:
         return
     # 자동 링크 미리보기 등 edited_timestamp 없는 갱신은 사용자의 메시지 수정으로 보고하지 않음.
     if not data.get('edited_timestamp') and (before is None or all(before.get(k) == after.get(k) for k in ('content', 'attachments', 'components', 'stickers'))):
@@ -438,7 +458,7 @@ def _al_delete(payload, ids, cached, bulk):
     events = []
     for index, mid in enumerate(ids, 1):
         snap = _al_saved(mid, cached.get(mid))
-        if _al_is_own_log(mid, snap, cached.get(mid)):
+        if _al_is_own_log(mid, snap, cached.get(mid)) or _al_bot_message(snap, cached.get(mid)):
             continue
         try:
             aid = int(snap['author_id']) if snap and snap.get('author_id') else None
@@ -598,13 +618,13 @@ async def _activity_role_update(before,after):
 
 @bot.listen('on_member_join')
 async def _activity_join(member):
-    if _al_scope(member.guild):
+    if _al_scope(member.guild) and not member.bot:
         _al_emit('📥 서버 입장','add',[('멤버',_al_label(member)),('계정 종류','봇' if member.bot else '일반 유저'),('계정 생성',_al_date(member.created_at)),('현재 인원',str(member.guild.member_count or '?'))])
 
 
 @bot.listen('on_member_remove')
 async def _activity_leave(member):
-    if _al_scope(member.guild):
+    if _al_scope(member.guild) and not member.bot:
         _al_timeouts.pop(member.id,None)
         _al_emit('📤 서버 퇴장','delete',[('멤버',_al_label(member)),('서버 가입',_al_date(member.joined_at)),('퇴장 전 역할',', '.join(r.name for r in member.roles if not r.is_default()) or '없음'),('현재 인원',str(member.guild.member_count or '?'))],audit=_al_audit_info(('kick','ban'),member.id))
 
@@ -657,8 +677,8 @@ async def _activity_user_update(before,after):
 
 @bot.listen('on_voice_state_update')
 async def _activity_voice(member,before,after):
-    if not _al_scope(member.guild): return
-    if before.channel != after.channel and not member.bot:
+    if not _al_scope(member.guild) or member.bot: return
+    if before.channel != after.channel:
         title='🔊 음성 채널 입장' if before.channel is None else '🔇 음성 채널 퇴장' if after.channel is None else '🔄 음성 채널 이동'
         _al_emit(title,'voice',[('멤버',_al_label(member)),('이전 채널',_al_label(before.channel,'채널')),('이후 채널',_al_label(after.channel,'채널'))])
     if before.channel is not None and after.channel is not None:
@@ -821,7 +841,7 @@ async def _activity_worker():
         embeds=[]; advances=[]; used=0
         for row,event in eligible:
             row_id,_,raw,part=row
-            if _al_queued_own_delete(event) or (part == 0 and 'pages' not in event and _al_is_automated(event)):
+            if _al_queued_own_delete(event) or _al_queued_bot_message(event) or _al_is_automated(event):
                 # 의도적으로 제외한 로그는 재시도 대기열에서도 제거한다.
                 with db: db.execute('DELETE FROM outbox WHERE id=?',(row_id,))
                 continue
@@ -878,7 +898,7 @@ async def _activity_ready():
         if not (p.view_channel and p.send_messages and p.embed_links): _al_log.warning('활동 로그 채널 보기/메시지 보내기/링크 임베드 권한 부족')
     if guild.me and not guild.me.guild_permissions.view_audit_log:
         _al_log.warning('감사 로그 보기 권한 없음: 관리 실행자는 식별되지 않을 수 있음')
-    print('[활동 로그] 메시지 전송 및 확인된 봇 자동 행동 보고 제외 / 사람의 삭제·수정 및 서버 활동 로그 활성화')
+    print('[활동 로그 V5] 봇·웹후크 메시지 수정/삭제, 확인된 봇 관리 행동, 봇 입퇴장·음성 활동 제외')
 
 
 _al_backfill_started = False
