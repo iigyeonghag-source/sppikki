@@ -222,6 +222,18 @@ def _al_audit_info(action, target=None, channel=None, author=None):
             'target': target, 'channel': channel, 'author': author}
 
 
+def _al_actor_is_bot(guild, uid, fallback=None):
+    if uid is None:
+        return None
+    if bot.user is not None and uid == bot.user.id:
+        return True
+    for obj in (guild.get_member(uid), fallback, bot.get_user(uid)):
+        flag = getattr(obj, 'bot', None)
+        if isinstance(flag, bool):
+            return flag
+    return None
+
+
 def _al_audit_record(entry, live=False):
     action = entry.action.name
     if action not in {'message_delete','message_bulk_delete','channel_create','channel_update','channel_delete','overwrite_create','overwrite_update','overwrite_delete','role_create','role_update','role_delete','member_role_update','member_update','kick','ban','unban'}:
@@ -236,13 +248,16 @@ def _al_audit_record(entry, live=False):
     old = _al_audits.get(entry.id)
     # 집계 항목 갱신을 감지한 경우에만 수신 시각을 갱신. 과거 REST 기록은 신규 사건으로 간주하지 않음.
     if old and count == old['count']:
+        if old.get('actor_bot') is None:
+            old['actor_bot'] = _al_actor_is_bot(entry.guild, uid, getattr(entry, 'user', None))
         return
     if old and count < old['count']:
         return
     if old and count > old['count']:
         stamp = _al_now().timestamp()  # 집계 증가를 발견한 시각 (정확한 삭제 시각 아님)
     _al_audits[entry.id] = {'action': action, 'target': target, 'channel': channel,
-        'actor': uid, 'label': label, 'reason': entry.reason, 'stamp': stamp, 'count': count}
+        'actor': uid, 'actor_bot': _al_actor_is_bot(entry.guild, uid, getattr(entry, 'user', None)),
+        'label': label, 'reason': entry.reason, 'stamp': stamp, 'count': count}
     _al_audits.move_to_end(entry.id)
     while len(_al_audits) > 2500:
         _al_audits.popitem(last=False)
@@ -254,7 +269,7 @@ async def _activity_audit(entry):
         _al_audit_record(entry, live=True)
 
 
-def _al_attribution(event):
+def _al_matching_audits(event):
     query = event.get('audit')
     if not query:
         return []
@@ -272,6 +287,21 @@ def _al_attribution(event):
                 continue
         if record['actor'] is not None:
             match.append(record)
+    return match
+
+
+def _al_is_automated(event):
+    # 실행자가 유일하게 식별되고 봇임이 확인된 경우만 제외한다.
+    # 삭제 대상의 작성자가 봇인 것만으로는 삭제 로그를 제외하지 않는다.
+    match = _al_matching_audits(event)
+    return bool(match) and len({r['actor'] for r in match}) == 1 and all(r.get('actor_bot') is True for r in match)
+
+
+def _al_attribution(event):
+    query = event.get('audit')
+    if not query:
+        return []
+    match = _al_matching_audits(event)
     actors = {r['actor'] for r in match}
     if len(actors) == 1:
         newest = max(match, key=lambda r: r['stamp'])
@@ -337,7 +367,7 @@ async def _activity_edit(payload):
     after = dict(before or {'id': str(payload.message_id), 'channel_id': str(payload.channel_id), 'created_at': discord.utils.snowflake_time(payload.message_id).isoformat()})
     raw_author = data.get('author') or {}
     if raw_author:
-        after.update(author_id=raw_author.get('id'), author=raw_author.get('global_name') or raw_author.get('username'), author_bot=raw_author.get('bot', False))
+        after.update(author_id=raw_author.get('id', after.get('author_id')), author=raw_author.get('global_name') or raw_author.get('username') or after.get('author'), author_bot=raw_author.get('bot', after.get('author_bot')))
     if 'webhook_id' in data:
         after['webhook_id'] = data['webhook_id']
     for key in ('content', 'embeds', 'components'):
@@ -350,6 +380,10 @@ async def _activity_edit(payload):
     if 'edited_timestamp' in data:
         after['edited_at'] = data['edited_timestamp']
     _al_remember(after)
+    # 봇/웹후크 수정은 출력하지 않되 최신 원문은 계속 저장한다.
+    # 사람이 나중에 해당 메시지를 삭제하면 원문을 복구할 수 있다.
+    if after.get('author_bot') or after.get('webhook_id'):
+        return
     # 자동 링크 미리보기 등 edited_timestamp 없는 갱신은 사용자의 메시지 수정으로 보고하지 않음.
     if not data.get('edited_timestamp') and (before is None or all(before.get(k) == after.get(k) for k in ('content', 'attachments', 'components', 'stickers'))):
         return
@@ -580,7 +614,7 @@ async def _activity_member_update(before,after):
 @bot.listen('on_user_update')
 async def _activity_user_update(before,after):
     guild=bot.get_guild(GUILD_ID)
-    if guild is None or guild.get_member(after.id) is None: return
+    if guild is None or guild.get_member(after.id) is None or after.bot: return
     changes=[]
     for k,label in [('name','사용자 이름'),('global_name','프로필 표시 이름')]:
         a,b=getattr(before,k,None),getattr(after,k,None)
@@ -591,7 +625,7 @@ async def _activity_user_update(before,after):
 @bot.listen('on_voice_state_update')
 async def _activity_voice(member,before,after):
     if not _al_scope(member.guild): return
-    if before.channel != after.channel:
+    if before.channel != after.channel and not member.bot:
         title='🔊 음성 채널 입장' if before.channel is None else '🔇 음성 채널 퇴장' if after.channel is None else '🔄 음성 채널 이동'
         _al_emit(title,'voice',[('멤버',_al_label(member)),('이전 채널',_al_label(before.channel,'채널')),('이후 채널',_al_label(after.channel,'채널'))])
     if before.channel is not None and after.channel is not None:
@@ -677,6 +711,10 @@ async def _activity_worker():
         embeds=[]; advances=[]; used=0
         for row,event in eligible:
             row_id,_,raw,part=row
+            if part == 0 and 'pages' not in event and _al_is_automated(event):
+                # 의도적으로 제외한 로그는 재시도 대기열에서도 제거한다.
+                with db: db.execute('DELETE FROM outbox WHERE id=?',(row_id,))
+                continue
             # 전송 분할이 시작되면 문구를 고정해 재시도 시에도 동일한 페이지를 보낸다.
             if 'pages' not in event:
                 event['pages']=_al_pages(event)
@@ -729,7 +767,7 @@ async def _activity_ready():
         if not (p.view_channel and p.send_messages and p.embed_links): _al_log.warning('활동 로그 채널 보기/메시지 보내기/링크 임베드 권한 부족')
     if guild.me and not guild.me.guild_permissions.view_audit_log:
         _al_log.warning('감사 로그 보기 권한 없음: 관리 실행자는 식별되지 않을 수 있음')
-    print('[활동 로그] 메시지 전송 보고 없음 / 삭제·수정 및 서버 활동 로그 활성화')
+    print('[활동 로그] 메시지 전송 및 확인된 봇 자동 행동 보고 제외 / 사람의 삭제·수정 및 서버 활동 로그 활성화')
 
 
 _al_backfill_started = False
